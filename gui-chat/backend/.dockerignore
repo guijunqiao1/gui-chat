@@ -1,0 +1,10 @@
+.venv
+__pycache__
+**/__pycache__
+.pytest_cache
+tests
+.env
+
+
+### dockerignore —— 构建上下文裁剪
+# 功能 ：告诉 Docker`docker build` 时哪些文件 不要 打包进构建上下文，减小镜像体积、避免把本地环境污染进镜像。
