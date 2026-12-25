@@ -7,7 +7,9 @@ RUN corepack enable && corepack prepare pnpm@latest --activate
 
 WORKDIR /app
 
-COPY package.json pnpm-lock.yaml ./
+# ⚠️ pnpm-workspace.yaml 必须一并复制：其中的 allowBuilds 白名单允许 prisma/sharp/esbuild 执行构建脚本，
+#    否则 pnpm 10.26+ 默认 strictDepBuilds=true 会报 ERR_PNPM_IGNORED_BUILDS 导致镜像构建失败
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY prisma ./prisma/
 
 RUN pnpm install --frozen-lockfile
