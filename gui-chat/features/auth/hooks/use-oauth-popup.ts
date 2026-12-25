@@ -45,10 +45,16 @@ export function useOAuthPopup(options: UseOAuthPopupOptions = {}) {
     setIsLoading(null)
   }, [])
 
-  const handleSuccess = useCallback(() => {
+  const handleSuccess = useCallback(async () => {
     if (successCalledRef.current) return
     successCalledRef.current = true
     cleanup()
+    // 弹窗登录写入 JWT cookie 后，getSession 会广播 session 事件刷新主窗口 SessionProvider
+    try {
+      await getSession()
+    } catch {
+      // 刷新异常时仍继续业务回调，由页面自身处理未登录态
+    }
     onSuccess?.()
   }, [cleanup, onSuccess])
 
