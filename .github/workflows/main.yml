@@ -200,19 +200,19 @@ jobs:
           set -e
           HOST="${{ secrets.ECS_USER }}@${{ secrets.ECS_HOST }}"
           DEPLOY_DIR="${{ env.ECS_DEPLOY_DIR }}"
-          ssh -o StrictHostKeyChecking=no "$HOST" "mkdir -p '$DEPLOY_DIR/src' '$DEPLOY_DIR/generated'"
+          # ECS 上未安装 rsync（实测 bash: rsync: command not found），统一用 tar over ssh，
+          # 不依赖远端任何额外工具；先清空 src 实现等价 --delete，避免残留旧文件
+          ssh -o StrictHostKeyChecking=no "$HOST" \
+            "rm -rf '$DEPLOY_DIR/src' && mkdir -p '$DEPLOY_DIR/src' '$DEPLOY_DIR/generated'"
           SRC="${{ env.PROJECT_ROOT }}/"
-          if command -v rsync >/dev/null 2>&1; then
-            rsync -e 'ssh -o StrictHostKeyChecking=no' -az --delete \
-              --exclude 'node_modules/' --exclude '.git/' --exclude '.next/' \
-              --exclude '.env*' --exclude 'backend/' --exclude '*.log' \
-              "$SRC" "$HOST:$DEPLOY_DIR/src/"
-          else
-            tar -C "$SRC" --exclude='node_modules' --exclude='.git' --exclude='.next' \
-              --exclude='.env*' --exclude='backend' -czf - . \
-              | ssh -o StrictHostKeyChecking=no "$HOST" "tar -xzf - -C '$DEPLOY_DIR/src'"
-          fi
+          tar -C "$SRC" \
+            --exclude='node_modules' --exclude='.git' --exclude='.next' \
+            --exclude='.env*' --exclude='backend' --exclude='*.log' \
+            -czf - . \
+            | ssh -o StrictHostKeyChecking=no "$HOST" "tar -xzf - -C '$DEPLOY_DIR/src'"
           echo "源码已同步到 $DEPLOY_DIR/src"
+          ssh -o StrictHostKeyChecking=no "$HOST" \
+            "ls '$DEPLOY_DIR/src' | head -20 && echo '---' && test -f '$DEPLOY_DIR/src/Dockerfile' && test -f '$DEPLOY_DIR/src/pnpm-workspace.yaml' && echo 'Dockerfile / pnpm-workspace.yaml OK'"
 
       - name: 在 ECS 上构建镜像并推送 TCR（国内网络，3 个 tag）
         timeout-minutes: 30
@@ -350,14 +350,9 @@ jobs:
           # 1) 创建部署目录 + 数据目录
           ssh -o StrictHostKeyChecking=no "$HOST" "mkdir -p '$DEPLOY_DIR/generated' && chmod -R 755 '$DEPLOY_DIR'"
 
-          # 2) 上传 docker-compose.yml（rsync 优先，scp 兜底）⚠️ 文件位于 gui-chat/ 子目录
+          # 2) 上传 docker-compose.yml（ECS 未装 rsync，统一用 scp）⚠️ 文件位于 gui-chat/ 子目录
           COMPOSE_SRC="${{ env.PROJECT_ROOT }}/docker-compose.yml"
-          if command -v rsync >/dev/null 2>&1; then
-            rsync -e 'ssh -o StrictHostKeyChecking=no' -avz --delete \
-              "$COMPOSE_SRC" "$HOST:$DEPLOY_DIR/docker-compose.yml"
-          else
-            scp -o StrictHostKeyChecking=no "$COMPOSE_SRC" "$HOST:$DEPLOY_DIR/docker-compose.yml"
-          fi
+          scp -o StrictHostKeyChecking=no "$COMPOSE_SRC" "$HOST:$DEPLOY_DIR/docker-compose.yml"
 
           # 3) 生成 / 上生产环境变量文件
           if [ -n "${{ secrets.PROD_ENV_FILE }}" ]; then
