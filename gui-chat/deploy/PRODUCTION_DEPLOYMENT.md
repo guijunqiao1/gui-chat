@@ -1,74 +1,62 @@
-# GitHub Actions → TCR → Docker 部署说明
+# Gui Chat 生产部署说明（self-hosted runner 标准流程）
 
-本目录用于将 Sky Chat 发布到 Linux 服务器。发布链路为：
+发布链路：
 
-`push main/master → GitHub Actions 构建镜像 → 推送 TCR → SSH 到服务器 → Compose 拉取新镜像并重建 app → Nginx 代理到 app:3000`。
+`push main/master → GitHub Actions 校验 → ECS 上的 self-hosted runner 构建镜像并推送 TCR → 同一 runner 用 docker compose 拉取该镜像并滚动更新 → /api/health 健康检查`
 
-## 首次服务器初始化
+流水线定义在仓库根 `.github/workflows/main.yml`，共三个 Job：
 
-以部署目录 `/opt/sky-chat` 为例，先在服务器执行：
+| Job | Runner | 做什么 |
+| --- | --- | --- |
+| `validate` | `ubuntu-latest` | pnpm 安装、prisma generate、格式/ESLint、`next build` dry-run |
+| `build-and-push-tcr` | `[self-hosted, linux, x64, gui-chat-ecs]` | 登录 TCR，`docker build` 出不可变镜像（tag = commit 短 sha），推 sha / 日期构建号 / latest 三个 tag |
+| `deploy-ecs` | 同上 | 写 `.env` 与 `docker-compose.override.yml`，`docker compose pull`、`up -d postgres` + pgvector、`up -d` 滚动更新、`/api/health` 健康检查 |
 
-```bash
-sudo mkdir -p /opt/sky-chat/deploy /opt/sky-chat/generated
-sudo chown -R 1001:1001 /opt/sky-chat/generated
-```
+镜像仓库为腾讯云 TCR（`ccr.ccs.tencentyun.com`），部署目录 `/opt/sky-chat-app`，编排文件用项目根 `docker-compose.yml`（仅 `app` + `postgres`，3000 端口）。`backend/`（FastAPI）不参与部署，已由 `.dockerignore` 排除。
 
-在 `/opt/sky-chat/.env` 创建仅保留在服务器上的生产配置：
+## 为什么用 self-hosted runner
 
-```env
-# 用 URL 安全的随机字符串；不要包含 #、空格或未转义的 $。
-POSTGRES_USER=skychat
-POSTGRES_PASSWORD=replace-with-a-long-random-password
-POSTGRES_DB=skychat
+GitHub 托管 runner 在海外，向国内 TCR 推送 100MB+ 镜像层实测无进度挂死（BuildKit pusher 45 分钟、docker CLI 20 分钟均卡住）。把 runner 常驻在 ECS 上后，构建、推送、拉取都在国内网络完成，整条流水线约 2 分钟。
 
-AUTH_SECRET=replace-with-a-long-random-secret
-NEXTAUTH_SECRET=replace-with-a-long-random-secret
-JWT_SECRET=replace-with-a-long-random-secret
-NEXTAUTH_URL=https://chat.example.com
-
-SILICONFLOW_API_KEY=...
-TAVILY_API_KEY=...
-ENABLE_RAG=true
-RAG_EMBEDDING_MODEL=BAAI/bge-m3
-
-# 默认占用宿主机 80。若已有宝塔/其他 Nginx 占用 80，改为 127.0.0.1:3001，
-# 再由已有 Nginx 反向代理至 http://127.0.0.1:3001。
-APP_HTTP_PORT=80
-```
-
-服务器必须预先安装 Docker Engine 和 Docker Compose plugin，并能访问 TCR。数据库数据保存在 Docker 卷中；应用升级不会删除它。应额外制定 `pg_dump` 备份计划。
+- runner 安装目录：`/opt/actions-runner`（v2.339.1）
+- 运行用户 `actions`（属 `docker` 组），systemd 服务 `actions.runner.guijunqiao1-gui-chat.gui-chat-ecs.service`
+- 常用命令：`cd /opt/actions-runner && ./svc.sh status|stop|start`
 
 ## GitHub Actions Secrets
 
-在仓库 `Settings → Secrets and variables → Actions` 配置：
-
 | Secret | 用途 |
 | --- | --- |
-| `ECS_HOST` | 服务器 IP 或 SSH 主机名 |
-| `ECS_USER` | 有权运行 Docker 的 Linux 用户 |
-| `ECS_SSH_PRIVATE_KEY` | 部署用户完整 SSH 私钥 |
-| `TCR_REGISTRY` | TCR 域名，例如 `ccr.ccs.tencentyun.com` |
-| `TCR_NAMESPACE` | TCR 命名空间 |
-| `TCR_REPOSITORY` | 仓库名，例如 `sky-chat` |
-| `TCR_USERNAME` | TCR 用户名 |
-| `TCR_PASSWORD` | TCR 密码或临时令牌 |
+| `TCR_REGISTRY` / `TCR_NAMESPACE` / `TCR_REPOSITORY` | 实例域名、命名空间、仓库名 |
+| `TCR_USERNAME` / `TCR_PASSWORD` | **长期访问凭证**（临时凭证 1 小时过期，不适用于 CI/CD） |
+| `PROD_ENV_FILE` | 整份生产 .env；不配则逐项读取下方 Secret |
+| `DATABASE_URL` / `AUTH_SECRET` / `NEXTAUTH_SECRET` / `NEXTAUTH_URL` / `JWT_SECRET` / `SILICONFLOW_API_KEY` | 未配 `PROD_ENV_FILE` 时必需 |
+| `TAVILY_API_KEY`、OAuth 凭据、`ENABLE_RAG`、`RAG_EMBEDDING_MODEL` | 可选 |
 
-可选 Repository Variable：`DEPLOY_PATH`，默认 `/opt/sky-chat`。
+`.env` 由流水线生成并 `chmod 600`（部署目录属主为 `actions`）；`DATABASE_URL` 会被 compose 的 `environment` 覆盖成容器内 `postgres:5432/guichat`。密钥请使用 URL 安全的随机字符串，不含 `#`、空格、未转义 `$`。
 
-## 端口与现有站点
+注意：不要在 `job outputs` 里传递由 Secret 拼成的值——GitHub 会在下游 Job 中清空它（本流水线因此让 deploy Job 用同一套 Secret 自行重算镜像地址）。
 
-本编排的 Nginx 默认绑定宿主机 80 端口，**不能与旧项目或宝塔 Nginx 同时占用 80**。不要使用“杀掉所有占用 80 的进程”的发布脚本。
+## 数据库迁移
 
-- 要替换旧站点：先人工确认旧容器/服务已下线，再使用 `APP_HTTP_PORT=80`。
-- 要与现有宝塔站点共存：设置 `APP_HTTP_PORT=127.0.0.1:3001`，在宝塔站点增加反向代理到 `http://127.0.0.1:3001`，并由宝塔管理域名与 HTTPS。
+`docker-entrypoint.sh` 启动时执行 `prisma migrate deploy`。**`prisma/migrations/` 必须完整提交到仓库**：曾因 `.gitignore` 忽略全部迁移、只放行 RAG 增量迁移，导致空库报 `relation "User" does not exist` 并留下失败迁移记录（P3009）。现已放开忽略规则并补齐 8 个历史迁移。
 
-## 发布后的检查
+若将来再出现 P3009，在部署目录执行（先 `docker compose stop app` 防止重启循环反复写入失败记录）：
 
 ```bash
-cd /opt/sky-chat
-docker compose -f deploy/docker-compose.production.yml ps
-docker compose -f deploy/docker-compose.production.yml logs -f app
-curl -fsS http://127.0.0.1:${APP_HTTP_PORT:-80}/api/health
+docker compose run --rm --no-deps --entrypoint sh app -c \
+  'prisma migrate resolve --rolled-back <migration_name>'
+docker compose up -d app
 ```
 
-应用启动脚本会执行 `prisma migrate deploy`。首次发布前必须确认镜像中的 `prisma/migrations` 完整，否则数据库迁移会失败。
+另外 Next.js standalone 会带上项目根 `prisma.config.ts`，其 `import "prisma/config"` 在运行镜像里不存在，故 Dockerfile runner 阶段已 `rm -f /app/prisma.config.ts`；运行期 schema/migrations 由 Dockerfile 单独 COPY 提供。
+
+## 发布后检查
+
+```bash
+cd /opt/sky-chat-app
+docker compose ps
+docker compose logs -f --tail 200 app postgres
+curl -fsS http://127.0.0.1:3000/api/health
+```
+
+公网访问需在云控制台安全组放行 3000，或由 CLB / Nginx 反代 443 → 3000。数据库数据在 Docker 卷 `postgres_data` 中，升级不会删除，仍建议制定 `pg_dump` 备份计划。
