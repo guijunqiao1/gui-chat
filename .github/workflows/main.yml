@@ -116,10 +116,9 @@ jobs:
     if: |
       (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) ||
       (github.event_name == 'workflow_dispatch' && inputs.ecs_deploy == 'true')
-    outputs:
-      image_base: ${{ steps.image-meta.outputs.image }}
-      tag_sha: ${{ steps.image-meta.outputs.tag_sha }}
-      full_image: ${{ steps.image-meta.outputs.image }}:${{ steps.image-meta.outputs.tag_sha }}
+    # 注意：不在 job outputs 里传递镜像地址 —— 该值由 Secrets 拼成，
+    # GitHub 会把这类敏感 output 在下游 job 中清空（实测 image_base 为空、tag_sha 正常）。
+    # 部署 job 用同一套 Secrets 自行重算，避免跨 job 传递敏感值。
 
     steps:
       - name: 检出代码
@@ -223,10 +222,16 @@ jobs:
 
       - name: 准备编排文件、.env 与镜像覆盖文件
         env:
-          IMAGE_BASE: ${{ needs.build-and-push-tcr.outputs.image_base }}
-          TAG_SHA: ${{ needs.build-and-push-tcr.outputs.tag_sha }}
+          TCR_REGISTRY_RAW: ${{ secrets.TCR_REGISTRY }}
+          TCR_NAMESPACE_RAW: ${{ secrets.TCR_NAMESPACE }}
+          TCR_REPOSITORY_RAW: ${{ secrets.TCR_REPOSITORY }}
         run: |
           set -e
+          # 与 build job 相同的规范化规则；tag 用本次 commit sha 保证不可变
+          REG="${TCR_REGISTRY_RAW#http://}"; REG="${REG#https://}"; REG="${REG%/}"; REG="${REG%%/*}"
+          NS="${TCR_NAMESPACE_RAW##*/}"; REPO="${TCR_REPOSITORY_RAW##*/}"
+          IMAGE_BASE="${REG}/${NS}/${REPO}"
+          TAG_SHA="${GITHUB_SHA::7}"
           DEPLOY_DIR="${{ env.ECS_DEPLOY_DIR }}"
           mkdir -p "$DEPLOY_DIR/generated"
           cp "${{ github.workspace }}/${{ env.PROJECT_ROOT }}/docker-compose.yml" "$DEPLOY_DIR/docker-compose.yml"
@@ -317,6 +322,6 @@ jobs:
       - name: 输出部署结果
         run: |
           echo "🎉 部署完成"
-          echo "   镜像：${{ needs.build-and-push-tcr.outputs.full_image }}"
+          echo "   本次 commit：${{ github.sha }}"
           echo "   部署目录：${{ env.ECS_DEPLOY_DIR }}"
           echo "   日志：cd ${{ env.ECS_DEPLOY_DIR }} && docker compose logs -f --tail 200 app postgres"
