@@ -54,6 +54,11 @@ RUN addgroup --system --gid 1001 nodejs && \
 # 使用 --chown 避免额外的权限修改层
 COPY --from=builder --chown=nextjs:nodejs /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
+# Next.js standalone 会带上项目根的 prisma.config.ts，它 import "prisma/config"（项目 devDependency，
+# standalone 的 node_modules 里没有）。runner 阶段的全局 prisma CLI 执行 migrate deploy 时会自动
+# 加载该文件并报 Cannot find module 'prisma/config'。运行期不需要它：schema/migrations 由下面
+# 的 COPY 提供，DATABASE_URL 走环境变量，故直接移除。
+RUN rm -f /app/prisma.config.ts
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/prisma ./prisma
 
