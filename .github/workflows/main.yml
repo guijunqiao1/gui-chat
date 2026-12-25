@@ -170,83 +170,102 @@ jobs:
           echo "tag_latest=latest"  >> "$GITHUB_OUTPUT"
           echo "==> Full image: ${IMAGE}:${TAG_SHA}"
 
-      - name: 准备 Docker Buildx (含缓存到 GHA)
-        uses: docker/setup-buildx-action@v3
-
-      - name: 登录腾讯云 TCR（规范化域名 + 凭证诊断）
-        env:
-          TCR_REGISTRY: ${{ steps.tcr-meta.outputs.registry }}
-          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
-          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+      # ⚠️ 构建与推送改在国内 ECS 上执行：GitHub 海外 runner 向 ccr.ccs.tencentyun.com
+      #    推送 100MB+ 镜像层实测无进度挂死（BuildKit pusher 45 分钟、docker CLI 20 分钟均卡住）。
+      #    GitHub Actions 只负责校验 + 同步源码（几 MB），ECS 国内 → 国内 TCR 推送很快。
+      - name: 准备 SSH 客户端 + 写入私钥 + 信任 ECS hostkey
         run: |
           set -e
-          echo "==> 检查 Registry 可达性：https://${TCR_REGISTRY}/v2/"
-          CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "https://${TCR_REGISTRY}/v2/" || echo "000")
-          echo "    HTTP ${CODE}（401 表示需要鉴权，属正常）"
-          if [ "$CODE" = "000" ]; then
-            echo "::error::无法连接 TCR 域名 ${TCR_REGISTRY}，请检查域名与公网访问白名单。"
+          mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+          printf '%s\n' "${{ secrets.ECS_SSH_PRIVATE_KEY || secrets.ECS_SSH_KEY }}" \
+            | tr -d '\r' | sed '/^$/d' > "$HOME/.ssh/id_rsa"
+          if ! head -n1 "$HOME/.ssh/id_rsa" | grep -q '^-----BEGIN'; then
+            echo "::error::ECS_SSH_KEY 首行不是 -----BEGIN...PRIVATE KEY-----，请复制完整私钥。"
             exit 1
           fi
+          if ! tail -n1 "$HOME/.ssh/id_rsa" | grep -q '^-----END'; then
+            LINE1=$(head -n1 "$HOME/.ssh/id_rsa")
+            if echo "$LINE1" | grep -q "OPENSSH"; then
+              echo "-----END OPENSSH PRIVATE KEY-----" >> "$HOME/.ssh/id_rsa"
+            else
+              echo "-----END RSA PRIVATE KEY-----" >> "$HOME/.ssh/id_rsa"
+            fi
+          fi
+          chmod 600 "$HOME/.ssh/id_rsa"
+          ssh-keyscan -H "${{ secrets.ECS_HOST }}" >> "$HOME/.ssh/known_hosts" 2>/dev/null || true
+          echo "SSH 配置完成"
+
+      - name: 同步源码到 ECS（仅源码，排除依赖/构建产物/密钥/backend）
+        run: |
+          set -e
+          HOST="${{ secrets.ECS_USER }}@${{ secrets.ECS_HOST }}"
+          DEPLOY_DIR="${{ env.ECS_DEPLOY_DIR }}"
+          ssh -o StrictHostKeyChecking=no "$HOST" "mkdir -p '$DEPLOY_DIR/src' '$DEPLOY_DIR/generated'"
+          SRC="${{ env.PROJECT_ROOT }}/"
+          if command -v rsync >/dev/null 2>&1; then
+            rsync -e 'ssh -o StrictHostKeyChecking=no' -az --delete \
+              --exclude 'node_modules/' --exclude '.git/' --exclude '.next/' \
+              --exclude '.env*' --exclude 'backend/' --exclude '*.log' \
+              "$SRC" "$HOST:$DEPLOY_DIR/src/"
+          else
+            tar -C "$SRC" --exclude='node_modules' --exclude='.git' --exclude='.next' \
+              --exclude='.env*' --exclude='backend' -czf - . \
+              | ssh -o StrictHostKeyChecking=no "$HOST" "tar -xzf - -C '$DEPLOY_DIR/src'"
+          fi
+          echo "源码已同步到 $DEPLOY_DIR/src"
+
+      - name: 在 ECS 上构建镜像并推送 TCR（国内网络，3 个 tag）
+        timeout-minutes: 30
+        run: |
+          set -e
+          HOST="${{ secrets.ECS_USER }}@${{ secrets.ECS_HOST }}"
+          DEPLOY_DIR="${{ env.ECS_DEPLOY_DIR }}"
+          REG="${{ steps.tcr-meta.outputs.registry }}"
+          IMAGE_BASE="${{ steps.tcr-meta.outputs.image }}"
+          TAG_SHA="${{ steps.tcr-meta.outputs.tag_sha }}"
+          TAG_DATE="${{ steps.tcr-meta.outputs.tag_date }}"
+          TAG_LATEST="${{ steps.tcr-meta.outputs.tag_latest }}"
+          USER_Q=$(printf '%q' "${{ secrets.TCR_USERNAME }}")
+          PASS_Q=$(printf '%q' "${{ secrets.TCR_PASSWORD }}")
+
+          ssh -o StrictHostKeyChecking=no "$HOST" \
+            DEPLOY_DIR="'$DEPLOY_DIR'" \
+            TCR_REGISTRY="'$REG'" \
+            TCR_USERNAME="$USER_Q" \
+            TCR_PASSWORD="$PASS_Q" \
+            IMAGE_BASE="'$IMAGE_BASE'" \
+            TAG_SHA="'$TAG_SHA'" \
+            TAG_DATE="'$TAG_DATE'" \
+            TAG_LATEST="'$TAG_LATEST'" \
+            'bash -se' << 'REMOTE'
+          set -e
+          # 1) 确保 Docker 可用
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "==> [1/4] 安装 Docker"
+            curl -fsSL https://get.docker.com | sh
+            if command -v systemctl >/dev/null 2>&1; then systemctl enable --now docker || true; fi
+          fi
+          echo "==> [1/4] Docker: $(docker --version)"
+          # 2) 登录 TCR
+          echo "==> [2/4] 登录 TCR：${TCR_REGISTRY}"
           if ! printf '%s' "$TCR_PASSWORD" | docker login "$TCR_REGISTRY" -u "$TCR_USERNAME" --password-stdin; then
-            echo "::error::TCR 登录失败（unauthorized: no scope specify 即凭证无效或已过期）。"
-            echo "::error::腾讯云 TCR 临时访问凭证仅 1 小时有效，CI/CD 必须在控制台『访问凭证 → 用户级账号』生成【长期访问凭证】。"
-            echo "::error::请更新 Secrets：TCR_USERNAME（用户级账号 ID）与 TCR_PASSWORD（长期密码），并确认 TCR_REGISTRY 仅填实例域名。"
+            echo "::error::ECS 登录 TCR 失败，检查 TCR_USERNAME/TCR_PASSWORD（须为长期访问凭证）。"
             exit 1
           fi
-          echo "TCR 登录成功：${TCR_REGISTRY}"
-
-      - name: 构建镜像（导出为 tar，推送交由下一步 docker CLI）
-        uses: docker/build-push-action@v6
-        with:
-          # ⚠️ Dockerfile 与构建上下文位于仓库子目录 gui-chat/（不是仓库根）
-          context: ${{ env.PROJECT_ROOT }}
-          file: ${{ env.PROJECT_ROOT }}/Dockerfile
-          # BuildKit 自带的 registry pusher 向国内 CCR 推送大层会无进度挂死（实测 45 分钟 0 进度），
-          # 改为先导出 tar，再用 docker CLI 推送（对 CCR 兼容性更好且可单独设超时）
-          push: false
-          outputs: type=docker,dest=/tmp/gui-chat-image.tar
-          # 利用 GitHub Actions 内置缓存加速下次构建
-          # mode=min：只导出最终镜像层。mode=max 会把所有中间层导出到 GHA cache，
-          # 在 Next.js 多阶段构建里导出量巨大且容易卡住，配合国内 TCR 推送会拖死整个 Job
-          cache-from: type=gha,scope=sky-chat-app
-          cache-to:   type=gha,scope=sky-chat-app,mode=min
-          # 关闭 provenance/SBOM attestation：会额外推 OCI artifact 到 registry，
-          # 国内 CCR 对其支持不完整时容易卡住或报 manifest 错误
-          provenance: false
-          sbom: false
-          tags: |
-            ${{ steps.tcr-meta.outputs.image }}:${{ steps.tcr-meta.outputs.tag_sha }}
-            ${{ steps.tcr-meta.outputs.image }}:${{ steps.tcr-meta.outputs.tag_date }}
-            ${{ steps.tcr-meta.outputs.image }}:${{ steps.tcr-meta.outputs.tag_latest }}
-          build-args: |
-            DATABASE_URL=${{ env.PRISMA_GENERATE_DATABASE_URL }}
-          # 保证构建阶段有 prisma generate 所需 env（运行时会被 DATABASE_URL env 覆盖）
-          secrets: |
-            BUILDKIT_INLINE_CACHE=1
-
-      - name: 加载镜像并用 docker CLI 推送到 TCR（3 个 tag）
-        timeout-minutes: 20
-        env:
-          IMAGE_BASE: ${{ steps.tcr-meta.outputs.image }}
-          TAG_SHA: ${{ steps.tcr-meta.outputs.tag_sha }}
-          TAG_DATE: ${{ steps.tcr-meta.outputs.tag_date }}
-          TAG_LATEST: ${{ steps.tcr-meta.outputs.tag_latest }}
-        run: |
-          set -e
-          echo "==> 加载本地镜像 tar（$(du -h /tmp/gui-chat-image.tar | cut -f1)）"
-          LOADED=$(docker load -q -i /tmp/gui-chat-image.tar | sed -n 's/^Loaded image: //p' | head -1)
-          if [ -z "$LOADED" ]; then
-            LOADED=$(docker images --format '{{.ID}}' | head -1)
-          fi
-          echo "    已加载：$LOADED"
-          # 统一打 3 个 tag：层只上传一次，后两个仅推 manifest
-          docker tag "$LOADED" "${IMAGE_BASE}:${TAG_SHA}"
-          docker tag "$LOADED" "${IMAGE_BASE}:${TAG_DATE}"
-          docker tag "$LOADED" "${IMAGE_BASE}:${TAG_LATEST}"
+          # 3) 构建（Dockerfile 内 corepack 装 pnpm，pnpm-workspace.yaml 已随源码同步）
+          echo "==> [3/4] docker build ${IMAGE_BASE}:${TAG_SHA}"
+          cd "$DEPLOY_DIR/src"
+          docker build -t "${IMAGE_BASE}:${TAG_SHA}" .
+          # 4) 打 3 个 tag 并推送（层只上传一次，后两个仅推 manifest）
+          echo "==> [4/4] docker push"
+          docker tag "${IMAGE_BASE}:${TAG_SHA}" "${IMAGE_BASE}:${TAG_DATE}"
+          docker tag "${IMAGE_BASE}:${TAG_SHA}" "${IMAGE_BASE}:${TAG_LATEST}"
           for TAG in "$TAG_SHA" "$TAG_DATE" "$TAG_LATEST"; do
-            echo "==> docker push ${IMAGE_BASE}:${TAG}"
+            echo "  push ${IMAGE_BASE}:${TAG}"
             docker push "${IMAGE_BASE}:${TAG}"
           done
+          echo "✅ 镜像已推送到 TCR"
+          REMOTE
 
       - name: 输出镜像版本（deploy job 复用）
         run: |
