@@ -2,8 +2,9 @@
 
 /**
  * Auth Error Page - 认证错误页面
- * 
- * 如果是在弹窗中，自动通知父窗口并关闭
+ *
+ * 弹窗内发生错误时只通知父窗口停止 loading，不自动关闭窗口，
+ * 让用户能看到具体错误码，避免"窗口一闪就没了"无法排查。
  */
 
 import { useSearchParams } from 'next/navigation'
@@ -14,16 +15,16 @@ export default function AuthErrorPage() {
   const error = searchParams.get('error')
   const notified = useRef(false)
 
-  // 如果是弹窗，通知父窗口并自动关闭
   useEffect(() => {
     if (notified.current) return
     notified.current = true
 
     if (typeof window !== 'undefined' && window.opener) {
-      // 通知父窗口登录被取消
-      window.opener.postMessage({ type: 'oauth-cancelled', error }, window.location.origin)
-      // 延迟关闭，让用户看到错误信息
-      setTimeout(() => window.close(), 1500)
+      try {
+        window.opener.postMessage({ type: 'oauth-cancelled', error }, window.location.origin)
+      } catch {
+        // opener 可能已关闭
+      }
     }
   }, [error])
 
@@ -41,18 +42,21 @@ export default function AuthErrorPage() {
         <p className="text-muted-foreground">
           {error === 'access_denied' && '你取消了登录授权'}
           {error === 'OAuthAccountNotLinked' && '该邮箱已被其他登录方式使用'}
-          {error === 'Configuration' && '服务配置错误，请联系管理员'}
+          {error === 'Configuration' && '服务配置错误，请联系管理员（OAuth 凭据可能未配置）'}
           {error === 'AccessDenied' && '访问被拒绝'}
           {error === 'Verification' && '验证链接已过期或无效'}
+          {error === 'OAuthSignin' && '发起第三方登录失败，请检查 OAuth 凭据与回调地址'}
+          {error === 'OAuthCallback' && '第三方回调校验失败，请检查 NEXTAUTH_URL 与回调地址'}
           {!error && '发生未知错误'}
-          {error && !['access_denied', 'OAuthAccountNotLinked', 'Configuration', 'AccessDenied', 'Verification'].includes(error) && `错误: ${error}`}
         </p>
-        <p className="text-sm text-muted-foreground">窗口将自动关闭...</p>
+        <p className="text-sm text-muted-foreground">
+          错误码：<code className="font-mono text-foreground">{error || 'unknown'}</code>
+        </p>
         <button
           onClick={() => window.close()}
           className="px-4 py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90"
         >
-          立即关闭
+          关闭窗口
         </button>
       </div>
     </div>

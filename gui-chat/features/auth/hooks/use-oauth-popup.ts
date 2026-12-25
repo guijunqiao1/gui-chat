@@ -2,9 +2,9 @@
 
 /**
  * OAuth Popup Hook - 弹窗 OAuth 登录
- * 
+ *
  * 双重检测机制：
- * 1. postMessage - 弹窗主动通知（快速）
+ * 1. postMessage - 弹窗主动通知（快速），严格校验 origin 与 source
  * 2. session 轮询 - 兜底方案（可靠）
  */
 
@@ -16,11 +16,14 @@ interface UseOAuthPopupOptions {
   onError?: (error: string) => void
 }
 
+const POPUP_TIMEOUT_MS = 5 * 60 * 1000
+
 export function useOAuthPopup(options: UseOAuthPopupOptions = {}) {
   const { onSuccess, onError } = options
   const [isLoading, setIsLoading] = useState<string | null>(null)
   const popupRef = useRef<Window | null>(null)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const messageHandlerRef = useRef<((e: MessageEvent) => void) | null>(null)
   const successCalledRef = useRef(false)
   const isPollingRef = useRef(false)
@@ -29,6 +32,10 @@ export function useOAuthPopup(options: UseOAuthPopupOptions = {}) {
     if (pollRef.current) {
       clearInterval(pollRef.current)
       pollRef.current = null
+    }
+    if (timeoutRef.current) {
+      clearTimeout(timeoutRef.current)
+      timeoutRef.current = null
     }
     if (messageHandlerRef.current) {
       window.removeEventListener('message', messageHandlerRef.current)
@@ -71,6 +78,8 @@ export function useOAuthPopup(options: UseOAuthPopupOptions = {}) {
     // 方式1: 监听 postMessage（快速响应）
     messageHandlerRef.current = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return
+      // 只接受本次打开的弹窗发来的消息
+      if (popupRef.current && event.source !== popupRef.current) return
       if (event.data?.type === 'oauth-success') {
         handleSuccess()
       } else if (event.data?.type === 'oauth-cancelled') {
@@ -83,19 +92,31 @@ export function useOAuthPopup(options: UseOAuthPopupOptions = {}) {
     pollRef.current = setInterval(() => {
       // 防止并发轮询
       if (isPollingRef.current) return
-      
+
       // 弹窗关闭时检查 session
       if (popupRef.current?.closed) {
         isPollingRef.current = true
-        getSession().then(session => {
-          if (session) {
-            handleSuccess()
-          } else {
+        getSession()
+          .then(session => {
+            if (session) {
+              handleSuccess()
+            } else {
+              cleanup()
+            }
+          })
+          .catch(() => {
             cleanup()
-          }
-        })
+          })
       }
     }, 200)
+
+    // 超时兜底：避免弹窗未关闭时 listener / interval 永久驻留
+    timeoutRef.current = setTimeout(() => {
+      if (!successCalledRef.current) {
+        cleanup()
+        onError?.('登录超时，请重试')
+      }
+    }, POPUP_TIMEOUT_MS)
   }, [cleanup, handleSuccess, onError])
 
   return { openPopup, isLoading }

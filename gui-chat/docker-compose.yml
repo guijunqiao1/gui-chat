@@ -40,6 +40,8 @@ services:
       # Docker 内部网络通过服务名 postgres 连接数据库（覆盖 .env 中的 localhost 地址）
       DATABASE_URL: 'postgresql://guichat:password123@postgres:5432/guichat'
       NODE_ENV: production
+      # 应用对外基址，决定 OAuth 回调地址；未配置时默认使用当前公网地址
+      NEXTAUTH_URL: '${NEXTAUTH_URL:-http://8.147.65.185:3000}'
     # 从 .env 加载 AUTH_SECRET、JWT_SECRET、SILICONFLOW_API_KEY、OAuth 凭据等
     env_file:
       - .env

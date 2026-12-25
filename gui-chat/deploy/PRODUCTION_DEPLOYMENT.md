@@ -29,7 +29,8 @@ GitHub 托管 runner 在海外，向国内 TCR 推送 100MB+ 镜像层实测无�
 | `TCR_REGISTRY` / `TCR_NAMESPACE` / `TCR_REPOSITORY` | 实例域名、命名空间、仓库名 |
 | `TCR_USERNAME` / `TCR_PASSWORD` | **长期访问凭证**（临时凭证 1 小时过期，不适用于 CI/CD） |
 | `PROD_ENV_FILE` | 整份生产 .env；不配则逐项读取下方 Secret |
-| `DATABASE_URL` / `AUTH_SECRET` / `NEXTAUTH_SECRET` / `NEXTAUTH_URL` / `JWT_SECRET` / `SILICONFLOW_API_KEY` | 未配 `PROD_ENV_FILE` 时必需 |
+| `DATABASE_URL` / `AUTH_SECRET` / `NEXTAUTH_SECRET` / `JWT_SECRET` / `SILICONFLOW_API_KEY` | 未配 `PROD_ENV_FILE` 时必需 |
+| `NEXTAUTH_URL` | 可选，默认 `http://8.147.65.185:3000`。决定 OAuth 回调地址，必须与浏览器访问地址一致；正式域名 + HTTPS 上线后改为 `https://<域名>`，并同步第三方控制台回调 |
 | `TAVILY_API_KEY`、OAuth 凭据、`ENABLE_RAG`、`RAG_EMBEDDING_MODEL` | 可选 |
 
 `.env` 由流水线生成并 `chmod 600`（部署目录属主为 `actions`）；`DATABASE_URL` 会被 compose 的 `environment` 覆盖成容器内 `postgres:5432/guichat`。密钥请使用 URL 安全的随机字符串，不含 `#`、空格、未转义 `$`。

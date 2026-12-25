@@ -2,20 +2,29 @@
 
 /**
  * OAuth Success Page - 登录成功页面
- * 
- * 通过 postMessage 通知父窗口，然后自动关闭
+ *
+ * 通过 postMessage 通知父窗口，然后自动关闭。
+ * 副作用放在 useEffect 中，避免渲染期弹窗关闭与 React 严格模式重复触发。
  */
 
-import { useRef } from 'react'
+import { useEffect, useRef } from 'react'
 
 export default function OAuthSuccessPage() {
   const sent = useRef(false)
 
-  if (!sent.current && typeof window !== 'undefined' && window.opener) {
+  useEffect(() => {
+    if (sent.current || typeof window === 'undefined') return
     sent.current = true
-    window.opener.postMessage({ type: 'oauth-success' }, window.location.origin)
+
+    if (window.opener) {
+      try {
+        window.opener.postMessage({ type: 'oauth-success' }, window.location.origin)
+      } catch {
+        // opener 可能已关闭
+      }
+    }
     window.close()
-  }
+  }, [])
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-background">
