@@ -32,7 +32,8 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)reload
 .env*
-migrations/*
+# 注意：prisma/migrations 必须随仓库提交。生产环境用 migrate deploy 从空库建表，
+# 缺任何一条历史迁移都会导致增量迁移失败（如 relation "User" does not exist / P3009）。
 # vercel
 .vercel
 
@@ -45,11 +46,6 @@ next-env.d.ts
 /lib/generated/prisma
 
 # Windsurf
-prisma/migrations/
-!prisma/migrations/
-prisma/migrations/*
-!prisma/migrations/20260815000000_add_rag_knowledge_base/
-!prisma/migrations/20260815000000_add_rag_knowledge_base/migration.sql
 .windsurf
 .claude
 .augment
