@@ -32,6 +32,8 @@ export const authOptions: NextAuthOptions = {
     GitHubProvider({
       clientId: process.env.GITHUB_CLIENT_ID!,
       clientSecret: process.env.GITHUB_CLIENT_SECRET!,
+      // GitHub 按 RFC 9207 在回调中返回 iss，NextAuth v4.24.14 以下需显式声明 issuer
+      issuer: 'https://github.com/login/oauth',
       authorization: {
         params: {
           prompt: 'consent',
