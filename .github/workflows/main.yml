@@ -42,7 +42,7 @@ env:
   # 参考：https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
   # ---------------------------------------------------------------------------
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
-  ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true' # 兜底，若个别 action 仍声明只支持 node20 时不被阻塞
+  # 不再同时设置 ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION（GitHub 判定为配置冲突并回退默认 Node 版本）
 
 jobs:
   #############################################################################
@@ -162,6 +162,7 @@ jobs:
           TAG_SHA="${GITHUB_SHA::7}"          # 短 sha：更易读
           TAG_DATE="$(date +%Y%m%d)-${GITHUB_RUN_NUMBER}"
           echo "image=$IMAGE"       >> "$GITHUB_OUTPUT"
+          echo "registry=$REG"     >> "$GITHUB_OUTPUT"
           echo "tag_sha=$TAG_SHA"   >> "$GITHUB_OUTPUT"
           echo "tag_date=$TAG_DATE" >> "$GITHUB_OUTPUT"
           echo "tag_latest=latest"  >> "$GITHUB_OUTPUT"
@@ -170,13 +171,27 @@ jobs:
       - name: 准备 Docker Buildx (含缓存到 GHA)
         uses: docker/setup-buildx-action@v3
 
-      - name: 登录腾讯云 TCR
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ secrets.TCR_REGISTRY }}
-          username: ${{ secrets.TCR_USERNAME }}
-          password: ${{ secrets.TCR_PASSWORD }}
-          logout: true
+      - name: 登录腾讯云 TCR（规范化域名 + 凭证诊断）
+        env:
+          TCR_REGISTRY: ${{ steps.tcr-meta.outputs.registry }}
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: |
+          set -e
+          echo "==> 检查 Registry 可达性：https://${TCR_REGISTRY}/v2/"
+          CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "https://${TCR_REGISTRY}/v2/" || echo "000")
+          echo "    HTTP ${CODE}（401 表示需要鉴权，属正常）"
+          if [ "$CODE" = "000" ]; then
+            echo "::error::无法连接 TCR 域名 ${TCR_REGISTRY}，请检查域名与公网访问白名单。"
+            exit 1
+          fi
+          if ! printf '%s' "$TCR_PASSWORD" | docker login "$TCR_REGISTRY" -u "$TCR_USERNAME" --password-stdin; then
+            echo "::error::TCR 登录失败（unauthorized: no scope specify 即凭证无效或已过期）。"
+            echo "::error::腾讯云 TCR 临时访问凭证仅 1 小时有效，CI/CD 必须在控制台『访问凭证 → 用户级账号』生成【长期访问凭证】。"
+            echo "::error::请更新 Secrets：TCR_USERNAME（用户级账号 ID）与 TCR_PASSWORD（长期密码），并确认 TCR_REGISTRY 仅填实例域名。"
+            exit 1
+          fi
+          echo "TCR 登录成功：${TCR_REGISTRY}"
 
       - name: 构建并推送镜像（3 个 tag：sha / 日期构建号 / latest）
         uses: docker/build-push-action@v6
@@ -225,7 +240,7 @@ jobs:
           # ============ ECS SSH ============
           [ -z "${{ secrets.ECS_HOST }}" ]                && missing="${missing} ECS_HOST"
           [ -z "${{ secrets.ECS_USER }}" ]                && missing="${missing} ECS_USER"
-          [ -z "${{ secrets.ECS_SSH_PRIVATE_KEY }}" ]     && missing="${missing} ECS_SSH_PRIVATE_KEY"
+          [ -z "${{ secrets.ECS_SSH_PRIVATE_KEY || secrets.ECS_SSH_KEY }}" ]     && missing="${missing} ECS_SSH_PRIVATE_KEY(或 ECS_SSH_KEY)"
           # ============ TCR（ECS 上要登录并拉取）============
           [ -z "${{ secrets.TCR_REGISTRY }}" ]            && missing="${missing} TCR_REGISTRY"
           [ -z "${{ secrets.TCR_NAMESPACE }}" ]           && missing="${missing} TCR_NAMESPACE"
@@ -240,7 +255,7 @@ jobs:
           if [ -n "${missing}" ]; then
             echo "::error::下列 Secrets 缺失，无法部署到 ECS：${missing}"
             echo "::error::请在 Settings → Secrets and variables → Actions 补齐。"
-            echo "::error::ECS_SSH_PRIVATE_KEY 必须是完整 PEM（含 -----BEGIN RSA PRIVATE KEY----- / -----END）"
+            echo "::error::ECS_SSH_PRIVATE_KEY 或 ECS_SSH_KEY 必须是完整 PEM（含 -----BEGIN RSA PRIVATE KEY----- / -----END）"
             exit 1
           fi
 
@@ -250,7 +265,7 @@ jobs:
           mkdir -p "$HOME/.ssh"
           chmod 700 "$HOME/.ssh"
           # 去除私钥可能的 \r、头尾空行；确保末尾有且仅有一个换行
-          printf '%s\n' "${{ secrets.ECS_SSH_PRIVATE_KEY }}" \
+          printf '%s\n' "${{ secrets.ECS_SSH_PRIVATE_KEY || secrets.ECS_SSH_KEY }}" \
             | tr -d '\r' \
             | sed '/^$/d; /^$/N; /^$/d' \
             > "$HOME/.ssh/id_rsa"
@@ -339,7 +354,7 @@ jobs:
             DEPLOY_DIR="'$DEPLOY_DIR'" \
             IMAGE_BASE="'$IMAGE_BASE'" \
             TAG_SHA="'$TAG_SHA'" \
-            TCR_REGISTRY="'${{ secrets.TCR_REGISTRY }}'" \
+            TCR_REGISTRY="'$REG'" \
             TCR_USERNAME="'${{ secrets.TCR_USERNAME }}'" \
             TCR_PASSWORD="'${{ secrets.TCR_PASSWORD }}'" \
             'bash -se' << 'REMOTE'

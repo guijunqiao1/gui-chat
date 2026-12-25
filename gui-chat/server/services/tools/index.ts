@@ -5,8 +5,6 @@
 import { ToolRegistry } from './registry'
 import { createWebSearchTool } from './web-search'
 import { createImageGenerationTool } from './image-generation'
-import { createKnowledgeSearchTool } from './knowledge-search'
-import { createMemorySearchTool } from './memory-search'
 import { isSiliconFlowS3Available } from '@/server/services/image/network-probe'
 
 // 创建全局工具注册表
