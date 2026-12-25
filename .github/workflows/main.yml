@@ -120,6 +120,8 @@ jobs:
     name: 构建镜像 → TCR（带 pgvector / pnpm / standalone 缓存）
     needs: validate
     runs-on: ubuntu-latest
+    # 防止构建/推送到国内 registry 卡死时无限挂起（默认 360 分钟太长）
+    timeout-minutes: 45
     # push 到 main/master 才发 TCR；PR 不发；workflow_dispatch 手动勾选 ecs_deploy=true 也发
     if: |
       (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) ||
@@ -201,8 +203,14 @@ jobs:
           file: ${{ env.PROJECT_ROOT }}/Dockerfile
           push: true
           # 利用 GitHub Actions 内置缓存加速下次构建
+          # mode=min：只导出最终镜像层。mode=max 会把所有中间层导出到 GHA cache，
+          # 在 Next.js 多阶段构建里导出量巨大且容易卡住，配合国内 TCR 推送会拖死整个 Job
           cache-from: type=gha,scope=sky-chat-app
-          cache-to:   type=gha,scope=sky-chat-app,mode=max
+          cache-to:   type=gha,scope=sky-chat-app,mode=min
+          # 关闭 provenance/SBOM attestation：会额外推 OCI artifact 到 registry，
+          # 国内 CCR 对其支持不完整时容易卡住或报 manifest 错误
+          provenance: false
+          sbom: false
           tags: |
             ${{ steps.tcr-meta.outputs.image }}:${{ steps.tcr-meta.outputs.tag_sha }}
             ${{ steps.tcr-meta.outputs.image }}:${{ steps.tcr-meta.outputs.tag_date }}
