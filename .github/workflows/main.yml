@@ -195,13 +195,16 @@ jobs:
           fi
           echo "TCR 登录成功：${TCR_REGISTRY}"
 
-      - name: 构建并推送镜像（3 个 tag：sha / 日期构建号 / latest）
+      - name: 构建镜像（导出为 tar，推送交由下一步 docker CLI）
         uses: docker/build-push-action@v6
         with:
           # ⚠️ Dockerfile 与构建上下文位于仓库子目录 gui-chat/（不是仓库根）
           context: ${{ env.PROJECT_ROOT }}
           file: ${{ env.PROJECT_ROOT }}/Dockerfile
-          push: true
+          # BuildKit 自带的 registry pusher 向国内 CCR 推送大层会无进度挂死（实测 45 分钟 0 进度），
+          # 改为先导出 tar，再用 docker CLI 推送（对 CCR 兼容性更好且可单独设超时）
+          push: false
+          outputs: type=docker,dest=/tmp/gui-chat-image.tar
           # 利用 GitHub Actions 内置缓存加速下次构建
           # mode=min：只导出最终镜像层。mode=max 会把所有中间层导出到 GHA cache，
           # 在 Next.js 多阶段构建里导出量巨大且容易卡住，配合国内 TCR 推送会拖死整个 Job
@@ -220,6 +223,30 @@ jobs:
           # 保证构建阶段有 prisma generate 所需 env（运行时会被 DATABASE_URL env 覆盖）
           secrets: |
             BUILDKIT_INLINE_CACHE=1
+
+      - name: 加载镜像并用 docker CLI 推送到 TCR（3 个 tag）
+        timeout-minutes: 20
+        env:
+          IMAGE_BASE: ${{ steps.tcr-meta.outputs.image }}
+          TAG_SHA: ${{ steps.tcr-meta.outputs.tag_sha }}
+          TAG_DATE: ${{ steps.tcr-meta.outputs.tag_date }}
+          TAG_LATEST: ${{ steps.tcr-meta.outputs.tag_latest }}
+        run: |
+          set -e
+          echo "==> 加载本地镜像 tar（$(du -h /tmp/gui-chat-image.tar | cut -f1)）"
+          LOADED=$(docker load -q -i /tmp/gui-chat-image.tar | sed -n 's/^Loaded image: //p' | head -1)
+          if [ -z "$LOADED" ]; then
+            LOADED=$(docker images --format '{{.ID}}' | head -1)
+          fi
+          echo "    已加载：$LOADED"
+          # 统一打 3 个 tag：层只上传一次，后两个仅推 manifest
+          docker tag "$LOADED" "${IMAGE_BASE}:${TAG_SHA}"
+          docker tag "$LOADED" "${IMAGE_BASE}:${TAG_DATE}"
+          docker tag "$LOADED" "${IMAGE_BASE}:${TAG_LATEST}"
+          for TAG in "$TAG_SHA" "$TAG_DATE" "$TAG_LATEST"; do
+            echo "==> docker push ${IMAGE_BASE}:${TAG}"
+            docker push "${IMAGE_BASE}:${TAG}"
+          done
 
       - name: 输出镜像版本（deploy job 复用）
         run: |
