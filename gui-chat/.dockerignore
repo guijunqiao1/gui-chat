@@ -54,6 +54,9 @@ Dockerfile
 docker-compose.yml
 .dockerignore
 
+# Python/FastAPI 后端（本次部署范围外，避免 COPY . . 把 .venv 与后端代码打进 Next.js 镜像）
+backend/
+
 # Generated images (runtime volume)
 public/generated
 

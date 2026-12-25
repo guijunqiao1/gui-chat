@@ -9,6 +9,8 @@ name: Gui-Chat CI/CD (pnpm + Next.js standalone → TCR → ECS docker-compose)
       - '**/*.md'
       - '.gitignore'
       - '.github/labeler.yml'
+      # 仅部署 Next.js 应用；FastAPI/Python 后端（gui-chat/backend/）不纳入 CI/CD
+      - 'gui-chat/backend/**'
   pull_request:
     branches:
       - main
@@ -57,6 +59,19 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v5  # v5 原生支持 Node 24（消除 Node20 deprecation 告警）
+
+      - name: 部署范围校验（仅 Next.js + postgres，排除 FastAPI/Python 后端）
+        run: |
+          set -e
+          if grep -Eq '^[[:space:]]{2}(backend|fastapi)[[:space:]]*:' docker-compose.yml; then
+            echo "::error::docker-compose.yml 中出现 Python/FastAPI 服务，本次部署要求排除 backend。"
+            exit 1
+          fi
+          if ! grep -Eq '^backend/?' .dockerignore; then
+            echo "::error::.dockerignore 未排除 backend/，Python 后端会被 COPY . . 打进 Next.js 镜像。"
+            exit 1
+          fi
+          echo "部署范围确认：仅 app(Next.js standalone) + postgres(pgvector)，backend/ 不参与构建与编排"
 
       - name: 安装 pnpm 与 Node
         uses: pnpm/action-setup@v4
