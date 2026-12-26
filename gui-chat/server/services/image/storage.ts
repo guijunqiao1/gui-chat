@@ -21,14 +21,19 @@ export interface StoredImage {
   filepath: string
 }
 
-/** 
- * 图片存储目录
+/**
+ * 解析图片存储目录的绝对路径
+ *
  * Docker/生产环境: /app/public/generated（绝对路径）
- * 开发环境: public/generated（相对路径）
+ * 开发环境: <cwd>/public/generated
+ * 可用 IMAGE_STORAGE_DIR 覆盖（相对路径基于 process.cwd()）
  */
-const STORAGE_DIR = process.env.IMAGE_STORAGE_DIR || (
-  process.env.NODE_ENV === 'production' ? '/app/public/generated' : 'public/generated'
-)
+export function resolveStorageDir(): string {
+  const configured = process.env.IMAGE_STORAGE_DIR || (
+    process.env.NODE_ENV === 'production' ? '/app/public/generated' : 'public/generated'
+  )
+  return path.isAbsolute(configured) ? configured : path.join(process.cwd(), configured)
+}
 
 /** 
  * 图片 URL 前缀
@@ -54,8 +59,7 @@ export function generateFilename(): string {
  * 确保存储目录存在
  */
 async function ensureStorageDir(): Promise<void> {
-  // 生产环境用绝对路径，开发环境用相对路径
-  const fullPath = STORAGE_DIR.startsWith('/') ? STORAGE_DIR : path.join(process.cwd(), STORAGE_DIR)
+  const fullPath = resolveStorageDir()
   if (!existsSync(fullPath)) {
     await mkdir(fullPath, { recursive: true })
   }
@@ -110,7 +114,7 @@ export async function downloadAndSave(remoteUrl: string): Promise<StoredImage> {
 
   // 生成文件名和路径
   const filename = generateFilename()
-  const filepath = STORAGE_DIR.startsWith('/') ? path.join(STORAGE_DIR, filename) : path.join(process.cwd(), STORAGE_DIR, filename)
+  const filepath = path.join(resolveStorageDir(), filename)
   const localUrl = `${URL_PREFIX}/${filename}`
 
   // 保存文件
